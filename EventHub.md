@@ -20,7 +20,7 @@ Reglas de negocio principales:
 | Dev | `develop` | https://eventhub-dev.miguelfnco2.workers.dev |
 | Prod | `main` | https://eventhub.miguelfnco2.workers.dev |
 
-Repositorio: https://github.com/Miguel-fnc/EventHub (fork de `rencaballero/EventHub`).
+Repositorio: https://github.com/Miguel-fnc/EventHub (fork de `rencaballero/EventHub`, donde corre el despliegue continuo).
 
 ---
 
@@ -35,6 +35,8 @@ Repositorio: https://github.com/Miguel-fnc/EventHub (fork de `rencaballero/Event
 | Seguridad | WebCrypto (PBKDF2-SHA256, 100 000 iteraciones; tokens SHA-256) | Hash de contraseñas y sesiones |
 | CI/CD | GitHub Actions | Pruebas, build, despliegue a Dev y Prod, monitoreo de disponibilidad |
 | Herramienta de despliegue | Wrangler 4 (CLI de Cloudflare) | Migraciones de D1, empaquetado y despliegue |
+| Infraestructura como código | Terraform 1.6+ con el proveedor `cloudflare/cloudflare` v5 | Creación y administración de las bases D1 |
+| Contenedores | Docker + Docker Hub | Imagen portable `eventhub` (API + frontend + D1 local) |
 | Observabilidad | Sentry (`@sentry/hono`, `@sentry/cloudflare`) + Workers Logs | Errores, trazas, releases y logs |
 | Pruebas | `node:test` (unitarias) + `infra/smoke.mjs` (integración) | Validaciones y flujo completo cliente/admin |
 | Runtime local | Node.js 24, Wrangler dev (Miniflare) | Desarrollo sin cuenta de Cloudflare |
@@ -273,7 +275,12 @@ flowchart TB
     end
 
     sentry["Sentry<br/>Org: infra-desarrollo-continuo-rj<br/>Proyecto: eventhub"]
+    dockerhub["Docker Hub<br/>Imagen: &lt;usuario&gt;/eventhub<br/>tags: dev, latest, &lt;sha&gt;"]
+    tf["Terraform<br/>infra/terraform"]
 
+    tf -->|"crea y administra"| ddev
+    tf -->|"crea y administra"| dprod
+    actions -->|"docker push"| dockerhub
     user -->|"HTTPS *.workers.dev"| wdev
     user -->|"HTTPS *.workers.dev"| wprod
     actions -->|"wrangler deploy + d1 migrations"| CF
@@ -287,15 +294,50 @@ flowchart TB
 |---|---|---|---|
 | Cloudflare Worker | `eventhub-dev` | Dev | `wrangler deploy --env dev` (pipeline) |
 | Cloudflare Worker | `eventhub` | Prod | `wrangler deploy` (pipeline) |
-| Base de datos D1 | `eventhub-dev` | Dev | `wrangler d1 create eventhub-dev` |
-| Base de datos D1 | `eventhub-prod` | Prod | `wrangler d1 create eventhub-prod` |
+| Base de datos D1 | `eventhub-dev` | Dev | Terraform (`cloudflare_d1_database.eventhub["dev"]`) |
+| Base de datos D1 | `eventhub-prod` | Prod | Terraform (`cloudflare_d1_database.eventhub["prod"]`) |
+| Imagen Docker | `<usuario>/eventhub` | `dev` / `latest` | Pipeline, job `docker` |
 | Static Assets | `frontend/dist` | Dev y Prod | Se sube junto con cada Worker |
 | Subdominio | `miguelfnco2.workers.dev` | Dev y Prod | Cuenta de Cloudflare |
 | API Token | Edit Cloudflare Workers + D1 Edit | CI | Dashboard de Cloudflare |
 | Proyecto Sentry | `eventhub` | Dev y Prod (`environment`) | Sentry |
 | GitHub Environments | `Dev`, `Prod` | — | Settings del repo |
 
-La configuración de los Workers y las bases (bindings, entornos y variables) está como código en `backend/wrangler.jsonc`.
+La configuración de los Workers (bindings, entornos y variables) está como código en `backend/wrangler.jsonc`.
+
+### 4.1 Infraestructura como código (Terraform)
+
+Código en [`infra/terraform`](../tree/develop/infra/terraform):
+
+| Archivo | Contenido |
+|---|---|
+| `versions.tf` | Terraform ≥ 1.6 y proveedor `cloudflare/cloudflare` ~> 5.0. El token se lee de `CLOUDFLARE_API_TOKEN`. |
+| `variables.tf` | `account_id` (validado), `project` (`eventhub`), `environments` (`dev`, `prod`) |
+| `main.tf` | `cloudflare_d1_database.eventhub` con `for_each` por entorno, `prevent_destroy` para proteger los datos |
+| `imports.tf` | Adopta las bases que ya existían, sin recrearlas |
+| `outputs.tf` | `d1_database_ids` y `d1_database_names`, que van en `wrangler.jsonc` |
+| `terraform.tfvars.example` | Valores de ejemplo |
+
+```hcl
+resource "cloudflare_d1_database" "eventhub" {
+  for_each   = var.environments
+  account_id = var.account_id
+  name       = "${var.project}-${each.key}"
+
+  read_replication = {
+    mode = "disabled"
+  }
+
+  lifecycle {
+    prevent_destroy = true
+    ignore_changes  = [primary_location_hint, jurisdiction]
+  }
+}
+```
+
+Flujo: `terraform init` → `terraform plan` → `terraform apply` → `terraform output d1_database_ids`. El workflow `terraform.yml` ejecuta `fmt -check`, `init` y `validate` en cada PR que toca la infraestructura.
+
+División de responsabilidades: **Terraform** administra los recursos persistentes (bases D1); **Wrangler** (desde GitHub Actions) despliega el código de los Workers y aplica las migraciones de esquema.
 
 ---
 
@@ -359,10 +401,15 @@ PRs de ejemplo en el repo:
 | Job | Cuándo corre | Pasos |
 |---|---|---|
 | **build** | Cada PR y cada push | **Backend:** `npm ci`, **pruebas unitarias** (`npm test`), verificación de tipos (`tsc`). **Frontend:** `npm ci`, build de Vite. **Integración:** Worker local con D1, registro de admin y `infra/smoke.mjs` (flujo completo cliente/admin). Sube el artefacto `frontend-dist`. |
+| **docker** | Cada PR y cada push | Construye la imagen, la levanta y le corre el smoke test. En `develop` la publica en Docker Hub como `:dev` y `:<sha>`; en `main`, como `:latest` y `:<sha>`. |
 | **Deploy to Dev** | Push a `develop` (si `DEPLOY_ENABLED=true`) | Migraciones D1 → bundle → release de Sentry → deploy de backend y frontend a `eventhub-dev` → health check → registro del deploy |
 | **Deploy to Prod** | Push a `main` (si `DEPLOY_ENABLED=true`) | Igual que Dev, sobre `eventhub` y `eventhub-prod`, en el environment `Prod` (puede requerir aprobación) |
 
 Backend y frontend se despliegan juntos porque viven en el mismo Worker: la API en `/api/*` y el frontend como Static Assets. Así las dos partes de una versión siempre coinciden.
+
+### `terraform.yml`: validación de infraestructura
+
+En cada PR que toca `infra/terraform`: `terraform fmt -check`, `terraform init -backend=false` y `terraform validate`.
 
 ### `uptime.yml`: monitoreo de disponibilidad
 
@@ -376,13 +423,28 @@ Cada 15 minutos consulta `/api/health` de Dev y Prod. Si falla, GitHub notifica 
 | `CLOUDFLARE_ACCOUNT_ID` | Secret | Cuenta de Cloudflare |
 | `SENTRY_AUTH_TOKEN` | Secret | Crear releases y subir source maps |
 | `SENTRY_DSN` | Secret | Destino de los errores de la app |
+| `DOCKERHUB_USERNAME` | Variable | Service connection con Docker Hub (usuario) |
+| `DOCKERHUB_TOKEN` | Secret | Service connection con Docker Hub (access token Read & Write) |
 | `DEPLOY_ENABLED` | Variable | Activa los jobs de despliegue |
 | `DEV_URL`, `PROD_URL` | Variable | Monitoreo de disponibilidad |
 | `APP_URL` | Variable de environment (`Dev` / `Prod`) | Health check después del deploy |
 
 ---
 
-## 8. Observabilidad
+## 8. Docker Hub
+
+- **Imagen:** `<usuario>/eventhub`. Contiene la API (Worker), el frontend compilado y una base D1 local, sobre el runtime oficial de Cloudflare (`workerd` vía Wrangler) en `node:24-slim`. Corre sin privilegios de root, con healthcheck sobre `/api/health` y volumen `/data` para persistir la base.
+- **Tags:** `dev` (último build de `develop`), `latest` (último build de `main`) y `<sha>` del commit, para cada versión.
+- **Service connection:** GitHub Actions se autentica con `docker/login-action` usando la variable `DOCKERHUB_USERNAME` y el secreto `DOCKERHUB_TOKEN`.
+- **Uso:**
+
+```bash
+docker run -d -p 8787:8787 -v eventhub-data:/data <usuario>/eventhub:latest
+```
+
+(Agregar capturas del repositorio en Docker Hub con sus tags y del Access Token creado.)
+
+## 9. Observabilidad
 
 - **Sentry:** errores no controlados (500) con stack trace legible (source maps), ruta, release (`eventhub@<sha>`) y entorno (`dev` / `production`); trazas de cada petición con las consultas a D1; releases con commits y deploys; alertas por correo de errores nuevos. No envía cuerpos de petición ni los headers `Authorization` y `Cookie`.
 - **Cloudflare Workers Logs y Metrics:** logs de la API, solicitudes, errores y CPU; métricas de D1.
@@ -390,7 +452,7 @@ Cada 15 minutos consulta `/api/health` de Dev y Prod. Si falla, GitHub notifica 
 
 ---
 
-## 9. Recursos creados en Cloudflare
+## 10. Recursos creados en Cloudflare
 
 | Componente | Recurso | URL / ID |
 |---|---|---|
